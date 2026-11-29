@@ -16,7 +16,7 @@
  * ciphertext under a hashed slot. Records are kept in --dir, one folder per room (rooms/), and file chunks, sealed, under blobs/.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
-import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PeerPigeonNode, type RoomHistory, type RoomStatsStore, type ServerRecord, type ServerRecordStore } from 'peerpigeon';
 import { installWebRtc } from './webrtc.ts';
@@ -97,18 +97,24 @@ export async function fsRecordStore(dir: string): Promise<ServerRecordStore> {
     async blobs() { return [...blobSizes.keys()]; },
     async blobUsage() { let bytes = 0; for (const n of blobSizes.values()) bytes += n; return { count: blobSizes.size, bytes }; },
     // Cleared by the owner (the console's Stored data): each record's file moves to
-    // <dir>/removed/<time>/<room>/, so it can be put back, and when it was cleared is kept in cleared.json
-    // so an old copy is not taken again.
-    async remove(room, slots, at) {
+    // <dir>/removed/<time>/<room>/, so it can be put back. Erased (an owned room's owner taking it down, as
+    // Jot's Stop publishing does): the file is deleted, nothing kept. Either way, when each record was
+    // cleared is kept in cleared.json (its slot's hash and a time, no content), so an old copy that another
+    // server or peer still has is not taken again.
+    async remove(room, slots, at, options?: { erase?: boolean }) {
       if (!ROOM.test(room)) return 0;
+      const erase = options?.erase === true;
       const aside = path.join(dir, 'removed', new Date().toISOString().replace(/[:.]/g, '-'), room);
       let moved = 0;
       for (const slot of slots) {
         if (!HEX.test(slot)) continue;
         cleared[`${room}:${slot}`] = Math.max(at, cleared[`${room}:${slot}`] ?? 0);
         if (!index.get(room)?.has(slot)) continue;
-        await mkdir(aside, { recursive: true });
-        await rename(path.join(roomsDir, room, `${slot}.json`), path.join(aside, `${slot}.json`)).catch(() => {});
+        if (erase) await unlink(path.join(roomsDir, room, `${slot}.json`)).catch(() => {});
+        else {
+          await mkdir(aside, { recursive: true });
+          await rename(path.join(roomsDir, room, `${slot}.json`), path.join(aside, `${slot}.json`)).catch(() => {});
+        }
         index.get(room)!.delete(slot);
         moved++;
       }
