@@ -47,6 +47,8 @@ It keeps records in `--dir`, one folder per room (`rooms/`), and file chunks und
 
 **Where data goes.** A server or a Node peer keeps everything in one folder: `--dir`, or the `PIGEONFS_DIR` environment variable, or `pigeonfs-server` / `pigeonfs-data` in the current folder. A server, when none is given, uses the folder it used last time, else a server data folder it finds on this machine's drives, else (the first time, in a terminal) it lists the drives (Linux, macOS, Windows) and suggests a `PigeonFS` folder on the largest one it can write to (in your home folder on the startup disk), made only if you take it; with no terminal to ask in, it stays `pigeonfs-server` here. On start it prints the folder and what it holds and asks (Enter uses it, or type another folder); the choice is remembered. `~` means your home folder. On a Mac, an external drive is `/Volumes/<drive name>/…`; if that drive is not mounted, it refuses to start rather than filling the startup disk.
 
+**Accounts from an older relay.** Relays keep no PigeonIdP accounts now; they live on the storage servers. Accounts a relay kept before (its `identities.json`) move over with `npm run move-accounts -- <relay data folder>` (PigeonStack's `./pigeon update` does it), and the file becomes `identities.moved.json`.
+
 ## How it works
 
 ### Greedy storage
