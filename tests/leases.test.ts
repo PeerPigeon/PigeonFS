@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fsRecordStore } from '../src/node/server.ts';
 
-// A room book's pages expire unless renewed (PeerPigeon's book-storage); other blobs are kept for good.
+// A room's pages store's pages expire unless renewed (PeerPigeon's pages storage); other blobs are kept for good.
 test('expiring pages on disk: kept until their time, dropped after, remembered across a restart', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'pigeonfs-leases-'));
   try {

@@ -62,7 +62,7 @@ export async function fsRecordStore(dir: string): Promise<ServerRecordStore> {
   await many(recordFiles, async ([room, name]) => {
     try { const rec = JSON.parse(await readFile(path.join(roomsDir, room, name), 'utf8')) as ServerRecord; index.get(room)!.set(rec.slot, rec); } catch { /* a torn file: skipped */ }
   });
-  // A room book's pages expire unless renewed (PeerPigeon's book-storage): when each was put or last
+  // A room's pages store's pages expire unless renewed (PeerPigeon's pages storage): when each was put or last
   // renewed, in leases.json (written a moment after a change). A blob not in it is kept for good.
   const leasesFile = path.join(dir, 'leases.json');
   const leases = new Map<string, number>(Object.entries(await readFile(leasesFile, 'utf8').then((t) => JSON.parse(t) as Record<string, number>, () => ({}))));
@@ -212,7 +212,7 @@ export function roomStatsIn(dir: string): RoomStatsStore {
 async function main(): Promise<void> {
   const dir = await chooseServerDir(arg('dir'));
   const owner = arg('owner');
-  // How many days a room book's page is kept when nobody uses it (PeerPigeon's default: 7).
+  // How many days a room pages store's page is kept when nobody uses it (PeerPigeon's default: 7).
   const pageDays = Number(arg('page-days') ?? process.env.PIGEONFS_PAGE_DAYS ?? 0);
   if (owner !== undefined) {
     if (!OWNER.test(owner)) throw new Error('--owner: the account key console.peerpigeon.io shows');
