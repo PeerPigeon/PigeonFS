@@ -4,7 +4,7 @@
  * carries their signaling. Peers find it through the relays (it announces the
  * role 'storage'), link to it over WebRTC, and move their records to it.
  *
- *   npm run server -- [--dir pigeonfs-server] [--signal ws://…] [--no-page] [--owner <account key>]
+ *   npm run server -- [--dir pigeonfs-server] [--signal ws://…] [--no-page] [--owner <account key>] [--page-days 7]
  *
  * --owner names the PigeonIdP account that runs it (kept in <dir>/owner.json, read on each ask, so it can
  * be changed while the server runs). Anyone can ask a server who its owner is; only that owner, signed in to
@@ -62,6 +62,20 @@ export async function fsRecordStore(dir: string): Promise<ServerRecordStore> {
   await many(recordFiles, async ([room, name]) => {
     try { const rec = JSON.parse(await readFile(path.join(roomsDir, room, name), 'utf8')) as ServerRecord; index.get(room)!.set(rec.slot, rec); } catch { /* a torn file: skipped */ }
   });
+  // A room book's pages expire unless renewed (PeerPigeon's book-storage): when each was put or last
+  // renewed, in leases.json (written a moment after a change). A blob not in it is kept for good.
+  const leasesFile = path.join(dir, 'leases.json');
+  const leases = new Map<string, number>(Object.entries(await readFile(leasesFile, 'utf8').then((t) => JSON.parse(t) as Record<string, number>, () => ({}))));
+  let leasesTimer: ReturnType<typeof setTimeout> | null = null;
+  const saveLeases = () => {
+    leasesTimer ??= setTimeout(async () => {
+      leasesTimer = null;
+      const tmp = `${leasesFile}.${process.pid}.tmp`;
+      await writeFile(tmp, JSON.stringify(Object.fromEntries(leases))).catch(() => {});
+      await rename(tmp, leasesFile).catch(() => {});
+    }, 2000);
+    (leasesTimer as { unref?: () => void }).unref?.();
+  };
   const clearedFile = path.join(dir, 'cleared.json');
   const cleared: Record<string, number> = await readFile(clearedFile, 'utf8').then((t) => JSON.parse(t), () => ({}));
   return {
@@ -95,6 +109,21 @@ export async function fsRecordStore(dir: string): Promise<ServerRecordStore> {
       blobSizes.set(address, sealed.length);
     },
     async blobs() { return [...blobSizes.keys()]; },
+    async leaseBlob(address, at) { if (HEX.test(address)) { leases.set(address, at); saveLeases(); } },
+    async keepBlob(address) { if (leases.delete(address)) saveLeases(); },
+    async blobLease(address) { return blobSizes.has(address) ? (leases.get(address) ?? null) : null; },
+    async dropExpiredBlobs(before) {
+      const gone: string[] = [];
+      for (const [address, at] of leases) {
+        if (at >= before) continue;
+        await unlink(path.join(blobsDir, address.slice(0, 2), address)).catch(() => {});
+        leases.delete(address);
+        blobSizes.delete(address);
+        gone.push(address);
+      }
+      if (gone.length) saveLeases();
+      return gone;
+    },
     async blobUsage() { let bytes = 0; for (const n of blobSizes.values()) bytes += n; return { count: blobSizes.size, bytes }; },
     // Cleared by the owner (the console's Stored data): each record's file moves to
     // <dir>/removed/<time>/<room>/, so it can be put back. Erased (an owned room's owner taking it down, as
@@ -183,6 +212,8 @@ export function roomStatsIn(dir: string): RoomStatsStore {
 async function main(): Promise<void> {
   const dir = await chooseServerDir(arg('dir'));
   const owner = arg('owner');
+  // How many days a room book's page is kept when nobody uses it (PeerPigeon's default: 7).
+  const pageDays = Number(arg('page-days') ?? process.env.PIGEONFS_PAGE_DAYS ?? 0);
   if (owner !== undefined) {
     if (!OWNER.test(owner)) throw new Error('--owner: the account key console.peerpigeon.io shows');
     await mkdir(dir, { recursive: true });
@@ -197,7 +228,7 @@ async function main(): Promise<void> {
     const up = await fetch(`http://127.0.0.1:${port}/stats`, { signal: AbortSignal.timeout(1500) }).then((r) => r.ok).catch(() => false);
     if (up) { signal = `ws://127.0.0.1:${port}/ws`; console.log(`Using the relay on this machine (${signal}).`); }
   }
-  const server = PeerPigeonNode.storageServer(signal ? { signalingServer: signal, automaticSignalingServer: false } : {}, await fsRecordStore(dir), { owner: () => ownerOf(dir), revoked: revokedIn(dir), roomStats: roomStatsIn(dir) });
+  const server = PeerPigeonNode.storageServer(signal ? { signalingServer: signal, automaticSignalingServer: false } : {}, await fsRecordStore(dir), { owner: () => ownerOf(dir), revoked: revokedIn(dir), roomStats: roomStatsIn(dir), ...(pageDays > 0 ? { pageDays } : {}) });
   await server.start();
   console.log(`PigeonFS storage server is up; keeping records in ${dir}.`);
   // The page too, from the same command (--no-page to leave it out).
