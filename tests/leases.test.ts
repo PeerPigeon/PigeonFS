@@ -30,7 +30,7 @@ test('expiring pages on disk: kept until their time, dropped after, remembered a
     assert.ok(await store.getBlob!(file));
     assert.ok(await store.getBlob!(both));
     assert.deepEqual((await store.blobs!()).sort(), [file, both]);
-    assert.ok(!(await readdir(path.join(dir, 'blobs', 'aa')).catch(() => [])).includes(page), 'the file is gone');
+    assert.ok(!(await readdir(path.join(dir, 'blobs', 'aa')).catch(() => [] as string[])).includes(page), 'the file is gone');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
