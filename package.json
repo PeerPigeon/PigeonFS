@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@fontsource-variable/archivo": "^5.3.0",
-    "freertc": "github:draeder/freertc#4b1d20a",
+    "freertc": "github:PeerPigeon/freertc#4b1d20a",
     "peerpigeon": "github:PeerPigeon/PeerPigeon#2382b73",
     "pigeonidp": "^1.0.3",
     "werift": "0.24.4",
