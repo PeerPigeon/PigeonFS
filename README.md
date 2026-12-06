@@ -6,7 +6,7 @@ Files across a [PeerPigeon](https://github.com/PeerPigeon/PeerPigeon) mesh: shar
 - **From everyone at once.** A fetch asks all the peers holding the file for its chunks, several at a time; once whole, the fetching peer holds it too and says so, and the next fetch has one more source.
 - **On PeerPigeon.** Relays are PeerPigeon's own choice: the FreeRTC client tries healthy local relays first and falls back to the nearest public ones. Messages are PeerPigeon gossip (to everyone) and direct messages (to one peer).
 
-> **2.0 is a rebuild.** The 1.x app (one large Vue component on PeerPigeon 1.0.6) is kept in [`legacy/`](legacy) for reference. The page looks like PigeonAI's: finding on the left; sharing, what this browser holds, and the mesh on the right.
+> **2.0 is a rebuild** of the 1.x app (one large Vue component on PeerPigeon 1.0.6; its code is in this repository's history, before December 2026). The page looks like PigeonAI's: finding on the left; sharing, what this browser holds, and the mesh on the right.
 
 ## Use it
 
@@ -95,7 +95,6 @@ src/core/sim.ts         a mesh in memory, for tests
 src/core/store*.ts      where chunks and files are kept
 src/node/               the Node peer (werift WebRTC, a folder store) and the storage server
 src/app/                the page
-legacy/                 PigeonFS 1.x
 ```
 
 ## Tests

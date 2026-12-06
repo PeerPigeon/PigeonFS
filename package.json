@@ -20,7 +20,7 @@
     "peerpigeon": "github:PeerPigeon/PeerPigeon#88850e2",
     "pigeonidp": "^1.0.3",
     "werift": "0.24.4",
-    "ws": "^8.21.3"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
