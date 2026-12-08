@@ -4,7 +4,11 @@
  * carries their signaling. Peers find it through the relays (it announces the
  * role 'storage'), link to it over WebRTC, and move their records to it.
  *
- *   npm run server -- [--dir pigeonfs-server] [--signal ws://…] [--no-page] [--owner <account key>] [--page-days 7]
+ *   npm run server -- [--dir pigeonfs-server] [--signal ws://…] [--no-page] [--owner <account key>] [--page-days 7] [--max-gb 10]
+ *
+ * --max-gb (or PIGEONFS_MAX_GB) is the most it keeps: records and chunks together, 10 GB unless set; 0 for no
+ * limit. A full server keeps what it has and takes no new record or chunk (a record it already has can still
+ * be updated); the peers keep theirs on the room's other servers.
  *
  * --owner names the PigeonIdP account that runs it (kept in <dir>/owner.json, read on each ask, so it can
  * be changed while the server runs). Anyone can ask a server who its owner is; only that owner, signed in to
@@ -35,7 +39,12 @@ const ROOM = /^o?[0-9a-f]{64}$/;
  * Records in a folder: <dir>/rooms/<room>/<slot>.json, written whole or not at
  * all. An index of every room is kept in memory, read once at start.
  */
-export async function fsRecordStore(dir: string): Promise<ServerRecordStore> {
+export const DEFAULT_MAX_GB = 10;
+export class StoreFull extends Error { constructor() { super('full'); } }
+
+export async function fsRecordStore(dir: string, options: { maxBytes?: number } = {}): Promise<ServerRecordStore & { usage(): { bytes: number; max: number } }> {
+  // 0 (or less): no limit.
+  const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_MAX_GB * 2 ** 30);
   const roomsDir = path.join(dir, 'rooms');
   await mkdir(roomsDir, { recursive: true });
   const index = new Map<string, Map<string, ServerRecord>>();
@@ -53,6 +62,9 @@ export async function fsRecordStore(dir: string): Promise<ServerRecordStore> {
     for (const name of await readdir(path.join(blobsDir, sub)).catch(() => [] as string[])) if (HEX.test(name)) blobFiles.push([sub, name]);
   }
   await many(blobFiles, async ([sub, name]) => { blobSizes.set(name, (await stat(path.join(blobsDir, sub, name)).catch(() => null))?.size ?? 0); });
+  const recordSizes = new Map<string, number>();
+  const used = () => { let n = 0; for (const b of blobSizes.values()) n += b; for (const b of recordSizes.values()) n += b; return n; };
+  const fits = (more: number) => maxBytes === 0 || used() + more <= maxBytes;
   const recordFiles: [string, string][] = [];
   for (const room of await readdir(roomsDir).catch(() => [] as string[])) {
     if (!ROOM.test(room)) continue;
@@ -60,7 +72,12 @@ export async function fsRecordStore(dir: string): Promise<ServerRecordStore> {
     for (const name of await readdir(path.join(roomsDir, room)).catch(() => [] as string[])) if (name.endsWith('.json')) recordFiles.push([room, name]);
   }
   await many(recordFiles, async ([room, name]) => {
-    try { const rec = JSON.parse(await readFile(path.join(roomsDir, room, name), 'utf8')) as ServerRecord; index.get(room)!.set(rec.slot, rec); } catch { /* a torn file: skipped */ }
+    try {
+      const text = await readFile(path.join(roomsDir, room, name), 'utf8');
+      const rec = JSON.parse(text) as ServerRecord;
+      index.get(room)!.set(rec.slot, rec);
+      recordSizes.set(`${room}/${rec.slot}`, Buffer.byteLength(text));
+    } catch { /* a torn file: skipped */ }
   });
   // A room's pages store's pages expire unless renewed (PeerPigeon's pages storage): when each was put or last
   // renewed, in leases.json (written a moment after a change). A blob not in it is kept for good.
@@ -82,11 +99,15 @@ export async function fsRecordStore(dir: string): Promise<ServerRecordStore> {
     async get(room, slot) { return index.get(room)?.get(slot) ?? null; },
     async put(rec) {
       if (!ROOM.test(rec.room) || !HEX.test(rec.slot)) throw new Error('bad record');
+      const text = JSON.stringify(rec), key = `${rec.room}/${rec.slot}`;
+      // Full: a new record is refused; one it has is still updated (an app's state moves on).
+      if (!recordSizes.has(key) && !fits(Buffer.byteLength(text))) throw new StoreFull();
       const folder = path.join(roomsDir, rec.room);
       await mkdir(folder, { recursive: true });
       const file = path.join(folder, `${rec.slot}.json`), tmp = `${file}.${process.pid}.tmp`;
-      await writeFile(tmp, JSON.stringify(rec));
+      await writeFile(tmp, text);
       await rename(tmp, file);
+      recordSizes.set(key, Buffer.byteLength(text));
       let m = index.get(rec.room);
       if (!m) index.set(rec.room, (m = new Map()));
       m.set(rec.slot, rec);
@@ -101,6 +122,7 @@ export async function fsRecordStore(dir: string): Promise<ServerRecordStore> {
     async putBlob(address, sealed) {
       if (!HEX.test(address)) throw new Error('bad address');
       if (blobSizes.has(address)) return;
+      if (!fits(sealed.length)) throw new StoreFull();
       const folder = path.join(blobsDir, address.slice(0, 2));
       await mkdir(folder, { recursive: true });
       const file = path.join(folder, address), tmp = `${file}.${process.pid}.tmp`;
@@ -145,6 +167,7 @@ export async function fsRecordStore(dir: string): Promise<ServerRecordStore> {
           await rename(path.join(roomsDir, room, `${slot}.json`), path.join(aside, `${slot}.json`)).catch(() => {});
         }
         index.get(room)!.delete(slot);
+        recordSizes.delete(`${room}/${slot}`);
         moved++;
       }
       if (index.get(room)?.size === 0) index.delete(room);
@@ -154,6 +177,7 @@ export async function fsRecordStore(dir: string): Promise<ServerRecordStore> {
       return moved;
     },
     async clearedAt(room, slot) { return cleared[`${room}:${slot}`] ?? 0; },
+    usage() { return { bytes: used(), max: maxBytes }; },
   };
 }
 
@@ -214,6 +238,10 @@ async function main(): Promise<void> {
   const owner = arg('owner');
   // How many days a room pages store's page is kept when nobody uses it (PeerPigeon's default: 7).
   const pageDays = Number(arg('page-days') ?? process.env.PIGEONFS_PAGE_DAYS ?? 0);
+  // The most it keeps (GB; 0: no limit).
+  const maxText = arg('max-gb') ?? process.env.PIGEONFS_MAX_GB?.trim() ?? '';
+  const maxGB = maxText === '' ? DEFAULT_MAX_GB : Number(maxText);
+  if (!Number.isFinite(maxGB) || maxGB < 0) throw new Error('--max-gb (PIGEONFS_MAX_GB): a number of GB, 0 for no limit');
   if (owner !== undefined) {
     if (!OWNER.test(owner)) throw new Error('--owner: the account key console.peerpigeon.io shows');
     await mkdir(dir, { recursive: true });
@@ -228,9 +256,11 @@ async function main(): Promise<void> {
     const up = await fetch(`http://127.0.0.1:${port}/stats`, { signal: AbortSignal.timeout(1500) }).then((r) => r.ok).catch(() => false);
     if (up) { signal = `ws://127.0.0.1:${port}/ws`; console.log(`Using the relay on this machine (${signal}).`); }
   }
-  const server = PeerPigeonNode.storageServer(signal ? { signalingServer: signal, automaticSignalingServer: false } : {}, await fsRecordStore(dir), { owner: () => ownerOf(dir), revoked: revokedIn(dir), roomStats: roomStatsIn(dir), ...(pageDays > 0 ? { pageDays } : {}) });
+  const store = await fsRecordStore(dir, { maxBytes: maxGB * 2 ** 30 });
+  const server = PeerPigeonNode.storageServer(signal ? { signalingServer: signal, automaticSignalingServer: false } : {}, store, { owner: () => ownerOf(dir), revoked: revokedIn(dir), roomStats: roomStatsIn(dir), ...(pageDays > 0 ? { pageDays } : {}) });
   await server.start();
-  console.log(`PigeonFS storage server is up; keeping records in ${dir}.`);
+  const gb = (n: number) => `${(n / 2 ** 30).toFixed(n < 2 ** 30 ? 2 : 1)} GB`;
+  { const u = store.usage(); console.log(`PigeonFS storage server is up; keeping records in ${dir} (${gb(u.bytes)} of ${u.max ? gb(u.max) : 'no limit'}).`); }
   // The page too, from the same command (--no-page to leave it out).
   if (!process.argv.includes('--no-page')) {
     try {
@@ -250,7 +280,9 @@ async function main(): Promise<void> {
   let last = '';
   setInterval(async () => {
     const s = await server.stats();
-    const line = `${s.rooms} room${s.rooms === 1 ? '' : 's'}, ${s.records} record${s.records === 1 ? '' : 's'}, ${s.blobs} chunk${s.blobs === 1 ? '' : 's'} (${(s.blobBytes / 1e6).toFixed(1)} MB); linked to ${s.servers} server${s.servers === 1 ? '' : 's'} and ${s.clients} peer${s.clients === 1 ? '' : 's'}`;
+    const u = store.usage();
+    const full = u.max && u.bytes >= u.max ? '; FULL: takes nothing new (raise PIGEONFS_MAX_GB)' : '';
+    const line = `${s.rooms} room${s.rooms === 1 ? '' : 's'}, ${s.records} record${s.records === 1 ? '' : 's'}, ${s.blobs} chunk${s.blobs === 1 ? '' : 's'} (${(s.blobBytes / 1e6).toFixed(1)} MB); ${gb(u.bytes)} of ${u.max ? gb(u.max) : 'no limit'}${full}; linked to ${s.servers} server${s.servers === 1 ? '' : 's'} and ${s.clients} peer${s.clients === 1 ? '' : 's'}`;
     if (line !== last) { console.log(line); last = line; }
   }, 3000).unref();
   // Ctrl+C always stops it: closing gets 3 s at most, and a second Ctrl+C stops it at once.

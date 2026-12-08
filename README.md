@@ -35,6 +35,7 @@ npm run server -- --dir pigeonfs-server
 
 It serves the page too (https, port 5173; `--no-page` to leave it out), so one command runs both. A server keeps PeerPigeon storage for any app and any room, the way a relay carries its signaling. Every PeerPigeon peer looks for servers and uses them when there are any; with none, storage works across the mesh as before.
 
+- **No more than it was set to keep.** `--max-gb` (or `PIGEONFS_MAX_GB`): records and chunks together, 10 GB unless set, 0 for no limit. A full server keeps what it has, still updates records it has, and answers a new record or chunk "full", so the peers keep it on the room's other servers.
 - **Found like relays.** A server announces the role `storage` in one scope (`peerpigeon-storage` / `servers`), and relays list it first. A peer dials only the servers it needs, over WebRTC, and the relays only signal.
 - **Kademlia placement.** A room's records live on the 3 servers whose ids are closest (XOR of SHA-256) to the room's id. When a server joins or leaves, they are handed to whichever servers are now closest.
 - **Moved, not copied.** When a room's servers come up, a peer sends them what it keeps and drops what it does not use (keys it subscribes to or replicates stay). It reads the rest back from them when asked. Writes go to the servers as they happen, and changes come back from them.
