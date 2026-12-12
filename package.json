@@ -18,7 +18,7 @@
     "@fontsource-variable/archivo": "^5.3.0",
     "freertc": "github:PeerPigeon/freertc#f98e1fd",
     "peerpigeon": "github:PeerPigeon/PeerPigeon#81ee8db",
-    "pigeonidp": "^1.0.3",
+    "pigeonidp": "^1.0.7",
     "werift": "0.24.4",
     "ws": "^8.23.1"
   },
