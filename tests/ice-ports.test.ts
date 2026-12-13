@@ -1,9 +1,13 @@
 // Reachable from any network (src/node/ice-ports.ts): WebRTC on a fixed UDP range, with the public address
 // offered as a host candidate on ports from it.
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { DEFAULT_ICE_PORTS, parseIcePorts } from '../src/node/ice-ports.ts';
 import { installWebRtc } from '../src/node/webrtc.ts';
+
+// WebRTC (werift) can keep sockets and timers open after a test that failed or timed out, and then this
+// file's process never ends: CI waited on it for hours with no output. End it once its tests are done.
+after(() => { setTimeout(() => process.exit(), 1000).unref(); });
 
 test('the range: 9445-9564 by default, "off" for any port, a bad one refused', () => {
   assert.deepEqual(parseIcePorts(undefined), DEFAULT_ICE_PORTS);
@@ -13,46 +17,52 @@ test('the range: 9445-9564 by default, "off" for any port, a bad one refused', (
   assert.throws(() => parseIcePorts('9610-9600'));
 });
 
-test('a connection offers the public address on a port from the range, and still opens', async () => {
+test('a connection offers the public address on a port from the range, and still opens', { timeout: 45_000 }, async () => {
   await installWebRtc({ ports: [9445, 9524], publicIp: '203.0.113.7' });
   const PC = (globalThis as unknown as { RTCPeerConnection: new (c: object) => any }).RTCPeerConnection;
   const a = new PC({ iceServers: [] }), b = new PC({ iceServers: [] });
-  const candidates: string[] = [];
-  a.onicecandidate = (e: any) => { if (e.candidate) { candidates.push(e.candidate.candidate); void b.addIceCandidate(e.candidate); } };
-  b.onicecandidate = (e: any) => { if (e.candidate) void a.addIceCandidate(e.candidate); };
-  const channel = a.createDataChannel('x');
-  const got = new Promise<string>((resolve) => { b.ondatachannel = (e: any) => { e.channel.onmessage = (m: any) => resolve(String(m.data)); }; });
-  channel.onopen = () => channel.send('hello');
-  await a.setLocalDescription(await a.createOffer());
-  await b.setRemoteDescription(a.localDescription);
-  await b.setLocalDescription(await b.createAnswer());
-  await a.setRemoteDescription(b.localDescription);
-  assert.equal(await Promise.race([got, new Promise((r) => setTimeout(() => r('timeout'), 15000))]), 'hello');
-  const fields = candidates.map((c) => c.split(' '));
-  assert.ok(fields.some((f) => f[4] === '203.0.113.7' && f[7] === 'host'), 'the public address, as a host candidate');
-  // Every socket on all interfaces: the public candidate's port answers on this machine's own address too.
-  for (const f of fields) { assert.ok(Number(f[5]) >= 9445 && Number(f[5]) <= 9524, `port ${f[5]} in the range`); assert.ok(!f[4].includes(':'), 'IPv4 only'); }
-  a.close(); b.close();
+  try {
+    const candidates: string[] = [];
+    a.onicecandidate = (e: any) => { if (e.candidate) { candidates.push(e.candidate.candidate); void b.addIceCandidate(e.candidate); } };
+    b.onicecandidate = (e: any) => { if (e.candidate) void a.addIceCandidate(e.candidate); };
+    const channel = a.createDataChannel('x');
+    const got = new Promise<string>((resolve) => { b.ondatachannel = (e: any) => { e.channel.onmessage = (m: any) => resolve(String(m.data)); }; });
+    channel.onopen = () => channel.send('hello');
+    await a.setLocalDescription(await a.createOffer());
+    await b.setRemoteDescription(a.localDescription);
+    await b.setLocalDescription(await b.createAnswer());
+    await a.setRemoteDescription(b.localDescription);
+    assert.equal(await Promise.race([got, new Promise((r) => setTimeout(() => r('timeout'), 15000))]), 'hello');
+    const fields = candidates.map((c) => c.split(' '));
+    assert.ok(fields.some((f) => f[4] === '203.0.113.7' && f[7] === 'host'), 'the public address, as a host candidate');
+    // Every socket on all interfaces: the public candidate's port answers on this machine's own address too.
+    for (const f of fields) { assert.ok(Number(f[5]) >= 9445 && Number(f[5]) <= 9524, `port ${f[5]} in the range`); assert.ok(!f[4].includes(':'), 'IPv4 only'); }
+  } finally {
+    a.close(); b.close();
+  }
 });
 
-test('the public candidate answers on every address here (a VM: not bound to its first, private one)', async () => {
+test('the public candidate answers on every address here (a VM: not bound to its first, private one)', { timeout: 45_000 }, async () => {
   await installWebRtc({ ports: [9445, 9524], publicIp: '203.0.113.7' });
   const PC = (globalThis as unknown as { RTCPeerConnection: new (c: object) => any }).RTCPeerConnection;
   const a = new PC({ iceServers: [] }), b = new PC({ iceServers: [] });
-  // b hears only a's public candidate, pointed at this machine's loopback: as a router forwarding the port
-  // here would deliver it, on an address the socket was not opened for by name.
-  a.onicecandidate = (e: any) => {
-    const c = e.candidate?.candidate as string | undefined;
-    if (c && c.split(' ')[4] === '203.0.113.7') void b.addIceCandidate({ candidate: c.replace(' 203.0.113.7 ', ' 127.0.0.1 '), sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex });
-  };
-  b.onicecandidate = (e: any) => { if (e.candidate) void a.addIceCandidate(e.candidate); };
-  const channel = a.createDataChannel('x');
-  const got = new Promise<string>((resolve) => { b.ondatachannel = (e: any) => { e.channel.onmessage = (m: any) => resolve(String(m.data)); }; });
-  channel.onopen = () => channel.send('through the forward');
-  await a.setLocalDescription(await a.createOffer());
-  await b.setRemoteDescription(a.localDescription);
-  await b.setLocalDescription(await b.createAnswer());
-  await a.setRemoteDescription(b.localDescription);
-  assert.equal(await Promise.race([got, new Promise((r) => setTimeout(() => r('timeout'), 15000))]), 'through the forward');
-  a.close(); b.close();
+  try {
+    // b hears only a's public candidate, pointed at this machine's loopback: as a router forwarding the port
+    // here would deliver it, on an address the socket was not opened for by name.
+    a.onicecandidate = (e: any) => {
+      const c = e.candidate?.candidate as string | undefined;
+      if (c && c.split(' ')[4] === '203.0.113.7') void b.addIceCandidate({ candidate: c.replace(' 203.0.113.7 ', ' 127.0.0.1 '), sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex });
+    };
+    b.onicecandidate = (e: any) => { if (e.candidate) void a.addIceCandidate(e.candidate); };
+    const channel = a.createDataChannel('x');
+    const got = new Promise<string>((resolve) => { b.ondatachannel = (e: any) => { e.channel.onmessage = (m: any) => resolve(String(m.data)); }; });
+    channel.onopen = () => channel.send('through the forward');
+    await a.setLocalDescription(await a.createOffer());
+    await b.setRemoteDescription(a.localDescription);
+    await b.setLocalDescription(await b.createAnswer());
+    await a.setRemoteDescription(b.localDescription);
+    assert.equal(await Promise.race([got, new Promise((r) => setTimeout(() => r('timeout'), 15000))]), 'through the forward');
+  } finally {
+    a.close(); b.close();
+  }
 });
