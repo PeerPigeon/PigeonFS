@@ -35,8 +35,15 @@ test('a connection offers the public address on a port from the range, and still
     assert.equal(await Promise.race([got, new Promise((r) => setTimeout(() => r('timeout'), 15000))]), 'hello');
     const fields = candidates.map((c) => c.split(' '));
     assert.ok(fields.some((f) => f[4] === '203.0.113.7' && f[7] === 'host'), 'the public address, as a host candidate');
-    // Every socket on all interfaces: the public candidate's port answers on this machine's own address too.
-    for (const f of fields) { assert.ok(Number(f[5]) >= 9445 && Number(f[5]) <= 9524, `port ${f[5]} in the range: ${f.join(" ")}`); assert.ok(!f[4].includes(':'), 'IPv4 only'); }
+    // Every socket is opened on a port from the range: a host candidate's own port, and a reflexive one's local
+    // port (rport). A reflexive candidate's own port is what a NAT chose, outside anyone's range (seen on
+    // GitHub's runners).
+    const inRange = (port: string) => Number(port) >= 9445 && Number(port) <= 9524;
+    for (const f of fields) {
+      const local = f[7] === 'host' ? f[5] : f[f.indexOf('rport') + 1];
+      assert.ok(inRange(local), `local port ${local} in the range: ${f.join(' ')}`);
+      assert.ok(!f[4].includes(':'), 'IPv4 only');
+    }
   } finally {
     a.close(); b.close();
   }
