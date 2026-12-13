@@ -17,6 +17,8 @@ import { pathToFileURL } from 'node:url';
 // A connection takes a port for each IPv4 address here and one for the public address (three on the Mini's
 // VM): 120 ports cover 40 links at once, more than a server's 32.
 export const DEFAULT_ICE_PORTS: [number, number] = [9445, 9564];
+/** Between one forward asked of the router and the next. */
+const MAP_GAP_MS = 100;
 
 /** "9445-9564" → [9445, 9564]; "off" → null. */
 export function parseIcePorts(text: string | undefined): [number, number] | null {
@@ -57,15 +59,14 @@ export async function openIcePorts(range: [number, number], log: (line: string) 
     mappings.push(first);
     if (!publicIp && first.externalIp && !pm.isNonPublicIPv4(first.externalIp)) publicIp = first.externalIp;
     const ports = Array.from({ length: total - 1 }, (_, i) => range[0] + 1 + i);
-    // A few at a time: some routers drop a burst of requests.
-    let next = 0;
-    await Promise.all(Array.from({ length: Math.min(8, ports.length) }, async () => {
-      while (next < ports.length) {
-        const port = ports[next++];
-        const m = await pm.mapPort({ internalPort: port, externalPort: port, protocol: 'UDP', description: `pigeonfs webrtc ${port}` }).catch(() => null);
-        if (m) { mappings.push(m); if (!publicIp && m.externalIp && !pm.isNonPublicIPv4(m.externalIp)) publicIp = m.externalIp; }
-      }
-    }));
+    // One at a time, a moment apart: eight at once made a home router's UPnP service restart (Dan's, Dec 13),
+    // which dropped every forward it held, the relay's TCP ones too. freertc's portmap renews each forward
+    // and asks the router again when it has forgotten them.
+    for (const port of ports) {
+      const m = await pm.mapPort({ internalPort: port, externalPort: port, protocol: 'UDP', description: `pigeonfs webrtc ${port}` }).catch(() => null);
+      if (m) { mappings.push(m); if (!publicIp && m.externalIp && !pm.isNonPublicIPv4(m.externalIp)) publicIp = m.externalIp; }
+      await new Promise((r) => setTimeout(r, MAP_GAP_MS));
+    }
   }
   if (mappings.length) log(`The router forwards UDP ${range[0]}-${range[1]} here (${mappings.length} of ${total})${publicIp ? `; public address ${publicIp}` : ''}.`);
   else log(`No router forwarded UDP ${range[0]}-${range[1]} (no UPnP or NAT-PMP answer). Browsers on other networks reach this server only if that range is forwarded here by hand, or opened in the server provider's firewall${given ? '' : ', with PIGEONFS_PUBLIC_IP set'}.`);
