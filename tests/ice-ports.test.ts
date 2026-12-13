@@ -1,0 +1,35 @@
+// Reachable from any network (src/node/ice-ports.ts): WebRTC on a fixed UDP range, with the public address
+// offered as a host candidate on ports from it.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { DEFAULT_ICE_PORTS, lanAddress, parseIcePorts } from '../src/node/ice-ports.ts';
+import { installWebRtc } from '../src/node/webrtc.ts';
+
+test('the range: 9445-9524 by default, "off" for any port, a bad one refused', () => {
+  assert.deepEqual(parseIcePorts(undefined), DEFAULT_ICE_PORTS);
+  assert.deepEqual(parseIcePorts('9600-9610'), [9600, 9610]);
+  assert.equal(parseIcePorts('off'), null);
+  assert.throws(() => parseIcePorts('80-90'));
+  assert.throws(() => parseIcePorts('9610-9600'));
+});
+
+test('a connection offers the public address on a port from the range, and still opens', async () => {
+  await installWebRtc({ ports: [9445, 9524], lanIp: lanAddress(), publicIp: '203.0.113.7' });
+  const PC = (globalThis as unknown as { RTCPeerConnection: new (c: object) => any }).RTCPeerConnection;
+  const a = new PC({ iceServers: [] }), b = new PC({ iceServers: [] });
+  const candidates: string[] = [];
+  a.onicecandidate = (e: any) => { if (e.candidate) { candidates.push(e.candidate.candidate); void b.addIceCandidate(e.candidate); } };
+  b.onicecandidate = (e: any) => { if (e.candidate) void a.addIceCandidate(e.candidate); };
+  const channel = a.createDataChannel('x');
+  const got = new Promise<string>((resolve) => { b.ondatachannel = (e: any) => { e.channel.onmessage = (m: any) => resolve(String(m.data)); }; });
+  channel.onopen = () => channel.send('hello');
+  await a.setLocalDescription(await a.createOffer());
+  await b.setRemoteDescription(a.localDescription);
+  await b.setLocalDescription(await b.createAnswer());
+  await a.setRemoteDescription(b.localDescription);
+  assert.equal(await Promise.race([got, new Promise((r) => setTimeout(() => r('timeout'), 15000))]), 'hello');
+  const fields = candidates.map((c) => c.split(' '));
+  assert.ok(fields.some((f) => f[4] === '203.0.113.7' && f[7] === 'host'), 'the public address, as a host candidate');
+  for (const f of fields) { assert.ok(Number(f[5]) >= 9445 && Number(f[5]) <= 9524, `port ${f[5]} in the range`); assert.ok(!f[4].includes(':'), 'IPv4 only'); }
+  a.close(); b.close();
+});

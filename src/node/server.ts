@@ -4,7 +4,10 @@
  * carries their signaling. Peers find it through the relays (it announces the
  * role 'storage'), link to it over WebRTC, and move their records to it.
  *
- *   npm run server -- [--dir pigeonfs-server] [--signal ws://…] [--no-page] [--owner <account key>] [--page-days 7] [--max-gb 10]
+ *   npm run server -- [--dir pigeonfs-server] [--signal ws://…] [--no-page] [--owner <account key>] [--page-days 7] [--max-gb 10] [--ice-ports 9445-9524]
+ *
+ * --ice-ports (or PIGEONFS_ICE_PORTS): the UDP range browsers connect to, forwarded by the router (UPnP or
+ * NAT-PMP) so a browser on any network reaches this server; "off" for any port (this network only).
  *
  * --max-gb (or PIGEONFS_MAX_GB) is the most it keeps: records and chunks together, 10 GB unless set; 0 for no
  * limit. A full server keeps what it has and takes no new record or chunk (a record it already has can still
@@ -24,6 +27,7 @@ import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:
 import path from 'node:path';
 import { PeerPigeonNode, type RoomHistory, type RoomStatsStore, type ServerRecord, type ServerRecordStore } from 'peerpigeon';
 import { installWebRtc } from './webrtc.ts';
+import { lanAddress, openIcePorts, parseIcePorts } from './ice-ports.ts';
 import { chooseServerDir } from './where.ts';
 
 function arg(name: string): string | undefined {
@@ -248,7 +252,10 @@ async function main(): Promise<void> {
     await writeFile(path.join(dir, 'owner.json'), `${JSON.stringify({ v: 1, owner, at: Date.now() }, null, 2)}\n`, { mode: 0o600 });
     console.log('This server is yours now: it shows up in console.peerpigeon.io.');
   }
-  await installWebRtc();
+  // Reachable from any network: WebRTC on a fixed UDP range the router forwards here (ice-ports.ts).
+  const icePorts = parseIcePorts(arg('ice-ports') ?? process.env.PIGEONFS_ICE_PORTS);
+  const opened = icePorts ? await openIcePorts(icePorts, (line) => console.log(line)) : null;
+  await installWebRtc({ ports: icePorts, lanIp: lanAddress(), publicIp: opened?.publicIp ?? null });
   // A relay on this machine, when there is one, so the server is listed where the peers here look first.
   let signal = arg('signal');
   if (!signal) {
@@ -292,7 +299,7 @@ async function main(): Promise<void> {
     stopping = true;
     console.log('Stopping… (Ctrl+C again to stop now)');
     setTimeout(() => process.exit(0), 3000).unref();
-    await server.close().catch(() => {});
+    await Promise.all([server.close().catch(() => {}), opened?.close()]);
     process.exit(0);
   };
   process.on('SIGINT', () => void stop());
