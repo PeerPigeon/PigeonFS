@@ -6,34 +6,27 @@
  * (UPnP, then NAT-PMP: freertc's portmap, as the relay does for its direct port), and offers the router's
  * public address with each port as a candidate, so a browser anywhere can reach it.
  *
- *   --ice-ports 9445-9524 (PIGEONFS_ICE_PORTS): the range; "off" for any port, as before.
+ *   --ice-ports 9445-9564 (PIGEONFS_ICE_PORTS): the range; "off" for any port, as before.
  *   PIGEONFS_PUBLIC_IP: the public address, when the router can't be asked (a server provider's machine,
  *   whose firewall then opens the range by hand).
  */
 import { createRequire } from 'node:module';
-import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const DEFAULT_ICE_PORTS: [number, number] = [9445, 9524];
+// A connection takes a port for each IPv4 address here and one for the public address (three on the Mini's
+// VM): 120 ports cover 40 links at once, more than a server's 32.
+export const DEFAULT_ICE_PORTS: [number, number] = [9445, 9564];
 
-/** "9445-9524" → [9445, 9524]; "off" → null. */
+/** "9445-9564" → [9445, 9564]; "off" → null. */
 export function parseIcePorts(text: string | undefined): [number, number] | null {
   const value = (text ?? '').trim();
   if (value === '') return DEFAULT_ICE_PORTS;
   if (value === 'off') return null;
   const m = /^(\d{2,5})(?:-(\d{2,5}))?$/.exec(value);
   const low = Number(m?.[1]), high = Number(m?.[2] ?? m?.[1]);
-  if (!m || low < 1024 || high > 65535 || high < low) throw new Error('--ice-ports (PIGEONFS_ICE_PORTS): a UDP port range such as 9445-9524, or off');
+  if (!m || low < 1024 || high > 65535 || high < low) throw new Error('--ice-ports (PIGEONFS_ICE_PORTS): a UDP port range such as 9445-9564, or off');
   return [low, high];
-}
-
-/** This machine's address on its network (the one the router forwards to). */
-export function lanAddress(): string | null {
-  for (const list of Object.values(networkInterfaces())) {
-    for (const a of list ?? []) if (a.family === 'IPv4' && !a.internal && !a.address.startsWith('169.254.')) return a.address;
-  }
-  return null;
 }
 
 type Mapping = { externalIp?: string | null; close(): Promise<void> };

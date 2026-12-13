@@ -4,7 +4,7 @@
  * carries their signaling. Peers find it through the relays (it announces the
  * role 'storage'), link to it over WebRTC, and move their records to it.
  *
- *   npm run server -- [--dir pigeonfs-server] [--signal ws://…] [--no-page] [--owner <account key>] [--page-days 7] [--max-gb 10] [--ice-ports 9445-9524]
+ *   npm run server -- [--dir pigeonfs-server] [--signal ws://…] [--no-page] [--owner <account key>] [--page-days 7] [--max-gb 10] [--ice-ports 9445-9564]
  *
  * --ice-ports (or PIGEONFS_ICE_PORTS): the UDP range browsers connect to, forwarded by the router (UPnP or
  * NAT-PMP) so a browser on any network reaches this server; "off" for any port (this network only).
@@ -27,7 +27,7 @@ import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:
 import path from 'node:path';
 import { PeerPigeonNode, type RoomHistory, type RoomStatsStore, type ServerRecord, type ServerRecordStore } from 'peerpigeon';
 import { installWebRtc } from './webrtc.ts';
-import { lanAddress, openIcePorts, parseIcePorts } from './ice-ports.ts';
+import { openIcePorts, parseIcePorts } from './ice-ports.ts';
 import { chooseServerDir } from './where.ts';
 
 function arg(name: string): string | undefined {
@@ -255,7 +255,7 @@ async function main(): Promise<void> {
   // Reachable from any network: WebRTC on a fixed UDP range the router forwards here (ice-ports.ts).
   const icePorts = parseIcePorts(arg('ice-ports') ?? process.env.PIGEONFS_ICE_PORTS);
   const opened = icePorts ? await openIcePorts(icePorts, (line) => console.log(line)) : null;
-  await installWebRtc({ ports: icePorts, lanIp: lanAddress(), publicIp: opened?.publicIp ?? null });
+  await installWebRtc({ ports: icePorts, publicIp: opened?.publicIp ?? null });
   // A relay on this machine, when there is one, so the server is listed where the peers here look first.
   let signal = arg('signal');
   if (!signal) {

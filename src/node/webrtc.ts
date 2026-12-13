@@ -11,7 +11,7 @@ const WEBRTC_GLOBALS = [
  * ice: the UDP port range every connection takes its port from, this machine's address on its network,
  * and the public address to offer with each port (ice-ports.ts): reachable from any network.
  */
-export async function installWebRtc(ice: { ports?: [number, number] | null; lanIp?: string | null; publicIp?: string | null } = {}): Promise<void> {
+export async function installWebRtc(ice: { ports?: [number, number] | null; publicIp?: string | null } = {}): Promise<void> {
   const g = globalThis as Record<string, unknown>;
   if (typeof g.WebSocket !== 'function') g.WebSocket = (await import('ws')).WebSocket;
   if (typeof g.RTCPeerConnection === 'function') return;
@@ -25,9 +25,10 @@ export async function installWebRtc(ice: { ports?: [number, number] | null; lanI
         iceCandidatePoolSize: 0,
         ...(ice.ports ? {
           icePortRange: ice.ports,
-          // One address on this network and the public one: a port each from the range, per connection.
+          // Every IPv4 address here and the public one, a port each from the range, every socket on all
+          // interfaces. Not one chosen address: on a VM (Lima on the Mini) the first is the VM's own private
+          // network, and sockets bound there never heard the router's forwarded packets, nor the network's.
           iceUseIpv6: false,
-          ...(ice.lanIp ? { iceInterfaceAddresses: { udp4: ice.lanIp } } : {}),
           ...(ice.publicIp ? { iceAdditionalHostAddresses: [ice.publicIp] } : {}),
         } : {}),
       });
