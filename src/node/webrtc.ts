@@ -2,7 +2,7 @@
  * WebRTC and WebSocket for PeerPigeon in Node (werift and ws), installed as
  * the browser globals PeerPigeon and the FreeRTC client expect.
  */
-import { createRequire } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 
 /**
  * Every UDP socket here (werift's) asks for this much receive and send buffer. Linux's default receive
@@ -18,7 +18,10 @@ let buffersSet = false;
 export function enlargeUdpBuffers(bytes = UDP_BUFFER_BYTES): void {
   if (buffersSet) return;
   buffersSet = true;
-  // werift calls dgram.createSocket through the module object each time, so replacing it here reaches it.
+  // werift's ESM build (what `import('werift')` loads) imports `createSocket` from "dgram" by name; its CJS
+  // build looks it up on the module object. Replaced on the object, then synced into the named export
+  // (syncBuiltinESMExports), it reaches both. Without the sync it reached neither of werift's sockets (found
+  // Dec 18, after 8eb3b61 shipped without it).
   const dgram = createRequire(import.meta.url)('node:dgram') as typeof import('node:dgram');
   const make = dgram.createSocket;
   (dgram as { createSocket: typeof dgram.createSocket }).createSocket = ((...args: Parameters<typeof dgram.createSocket>) => {
@@ -29,6 +32,7 @@ export function enlargeUdpBuffers(bytes = UDP_BUFFER_BYTES): void {
     });
     return socket;
   }) as typeof dgram.createSocket;
+  syncBuiltinESMExports();
 }
 const WEBRTC_GLOBALS = [
   'RTCCertificate', 'RTCDataChannel', 'RTCDataChannelEvent', 'RTCDtlsTransport', 'RTCError', 'RTCIceCandidate',
