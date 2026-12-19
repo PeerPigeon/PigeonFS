@@ -2,6 +2,34 @@
  * WebRTC and WebSocket for PeerPigeon in Node (werift and ws), installed as
  * the browser globals PeerPigeon and the FreeRTC client expect.
  */
+import { createRequire } from 'node:module';
+
+/**
+ * Every UDP socket here (werift's) asks for this much receive and send buffer. Linux's default receive
+ * buffer is 208 KiB, and werift reads its packets in JavaScript: a page sending a file comes in bursts the
+ * event loop can't always drain in time, the kernel drops the rest, and the page's congestion control
+ * slows to a crawl. Measured Dec 18 on the Mini's VM: 6,490,311 datagrams dropped for a full receive
+ * buffer (1 in 27), and pages' uploads to PigeonFS at about 150 kB/s while downloads ran at 2.7 MB/s.
+ * The kernel caps what is asked at net.core.rmem_max / wmem_max (4 MiB in the VM) and doubles it.
+ */
+export const UDP_BUFFER_BYTES = 4 * 1024 * 1024;
+let buffersSet = false;
+/** Bigger buffers for every UDP socket made from now on, in this process (once). */
+export function enlargeUdpBuffers(bytes = UDP_BUFFER_BYTES): void {
+  if (buffersSet) return;
+  buffersSet = true;
+  // werift calls dgram.createSocket through the module object each time, so replacing it here reaches it.
+  const dgram = createRequire(import.meta.url)('node:dgram') as typeof import('node:dgram');
+  const make = dgram.createSocket;
+  (dgram as { createSocket: typeof dgram.createSocket }).createSocket = ((...args: Parameters<typeof dgram.createSocket>) => {
+    const socket = make(...args);
+    socket.once('listening', () => {
+      try { socket.setRecvBufferSize(bytes); } catch { /* kept at the system's size */ }
+      try { socket.setSendBufferSize(bytes); } catch { /* kept at the system's size */ }
+    });
+    return socket;
+  }) as typeof dgram.createSocket;
+}
 const WEBRTC_GLOBALS = [
   'RTCCertificate', 'RTCDataChannel', 'RTCDataChannelEvent', 'RTCDtlsTransport', 'RTCError', 'RTCIceCandidate',
   'RTCIceTransport', 'RTCPeerConnection', 'RTCPeerConnectionIceEvent', 'RTCSctpTransport', 'RTCSessionDescription',
@@ -15,6 +43,7 @@ export async function installWebRtc(ice: { ports?: [number, number] | null; publ
   const g = globalThis as Record<string, unknown>;
   if (typeof g.WebSocket !== 'function') g.WebSocket = (await import('ws')).WebSocket;
   if (typeof g.RTCPeerConnection === 'function') return;
+  enlargeUdpBuffers();
   const werift = (await import('werift')) as unknown as Record<string, unknown>;
   for (const name of WEBRTC_GLOBALS) if (g[name] === undefined && werift[name] !== undefined) g[name] = werift[name];
   const Base = werift.RTCPeerConnection as new (config?: Record<string, unknown>) => object;
