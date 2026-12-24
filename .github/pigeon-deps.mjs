@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Moves this app's Pigeon dependencies to their newest commits
+// Moves this app's Pigeon dependencies to their newest commits, or newest npm versions where it names one
 // (.github/workflows/pigeon-deps.yml runs it, then builds, tests, and commits only if both pass).
 //
 // A dependency pinned to a commit (a codeload tarball, github:owner/repo#sha, git+https://...#sha) gets
@@ -75,7 +75,17 @@ for (const section of ['dependencies', 'devDependencies', 'optionalDependencies'
       }
       continue;
     } else {
-      continue; // an npm range: npm update handles it
+      // An npm range (^x.y.z): moved to the newest version on npm. PigeonFS installs from the registry
+      // only: an npm that refuses remote (GitHub) dependencies couldn't install it (Dan, Dec 24).
+      const range = /^([\^~]?)(\d+\.\d+\.\d+)$/.exec(spec);
+      if (!range) continue;
+      const latest = execFileSync('npm', ['view', name, 'version'], { encoding: 'utf8' }).trim();
+      if (/^\d+\.\d+\.\d+$/.test(latest) && latest !== range[2]) {
+        pkg[section][name] = `${range[1]}${latest}`;
+        moved.push(`${name} -> ${latest}`);
+        if (lock) { for (const k of Object.keys(lock.packages ?? {})) if (k.endsWith(`node_modules/${name}`)) { removed[k] = lock.packages[k]; delete lock.packages[k]; } }
+      }
+      continue;
     }
     if (next !== spec) {
       pkg[section][name] = next;
