@@ -52,6 +52,21 @@ export async function installWebRtc(ice: { ports?: [number, number] | null; publ
   for (const name of WEBRTC_GLOBALS) if (g[name] === undefined && werift[name] !== undefined) g[name] = werift[name];
   const Base = werift.RTCPeerConnection as new (config?: Record<string, unknown>) => object;
   g.RTCPeerConnection = class PigeonFsPeerConnection extends Base {
+    /**
+     * Closed for good: also stops every ICE transport, now and for a minute after (Dec 27, the iMac's server held
+     * all 120 of its UDP ports with 12 peers: 106 of its connections were closed, still "connecting", ICE done,
+     * both sockets open, because werift's close() never reached their ICE transports, so no server could link).
+     */
+    async close(): Promise<void> {
+      const self = this as unknown as { iceTransports?: Array<{ stop(): Promise<void> }> };
+      const stopIce = () => { for (const t of self.iceTransports ?? []) void t.stop().catch(() => {}); };
+      // Set first, so they run even if werift's close never returns. An offer or answer still being handled can
+      // make its ICE transport after the close: stopped too.
+      for (const ms of [1_000, 5_000, 15_000, 60_000]) (setTimeout(stopIce, ms) as { unref?: () => void }).unref?.();
+      try { await (Base.prototype as unknown as { close(): Promise<void> }).close.call(this); } catch { /* closed as far as it goes */ }
+      stopIce();
+    }
+
     constructor(config: Record<string, unknown> = {}) {
       super({
         ...config,
