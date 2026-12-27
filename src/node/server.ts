@@ -82,11 +82,11 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
   const recordSizes = new Map<string, number>();
   const used = () => { let n = 0; for (const b of blobSizes.values()) n += b; for (const b of recordSizes.values()) n += b; return n; };
   const fits = (more: number) => maxBytes === 0 || used() + more <= maxBytes;
-  // Every record is its own file too, and reading them was the other slow part of a start: 27,716 files (0.9 MB
-  // in all) took two minutes on the Mini's USB drive (Dec 26). So the index is also kept as one file,
-  // records-index.json, written a moment after each change: a start reads that and serves at once, then reads
-  // the record files in the background and takes from them anything the index file missed (a change in the
-  // moment before a stop). The record files stay what counts; the index file is only a quicker way to start.
+  // Every record is its own file too, and reading them was the other slow part of a start: 27,716 files took
+  // two minutes on the Mini's USB drive (Dec 26). So on a stop the index is also written as one file,
+  // records-index.json: a start reads that and serves at once, then reads the record files in the background
+  // and takes from them anything the index file missed. The record files stay what counts; the index file is
+  // only a quicker way to start.
   const indexFile = path.join(dir, 'records-index.json');
   const changed = new Set<string>(); // room/slot put or removed since the start: newer than either copy
   const readRecordFiles = async () => {
@@ -106,22 +106,13 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
     });
     return rooms;
   };
-  let indexTimer: ReturnType<typeof setTimeout> | null = null;
-  // `clean`: written on a stop, after every change. Only a clean index file is started from; after a crash (or
-  // a stop that didn't finish) the record files are read first, as before.
-  const indexText = (clean: boolean) => {
+  // Written only on a stop (flush), never while running: on the Mini the index is 88 MB, and writing it a
+  // moment after every change rewrote 88 MB every few seconds (Dec 26). A start that uses it deletes it, so
+  // after a crash there is none and the record files are read first, as before.
+  const indexText = () => {
     const rooms: Record<string, ServerRecord[]> = {};
     for (const [room, m] of index) rooms[room] = [...m.values()];
-    return JSON.stringify({ v: 1, clean, rooms });
-  };
-  const writeIndex = async () => {
-    const tmp = `${indexFile}.${process.pid}.tmp`;
-    await writeFile(tmp, indexText(false)).catch(() => {});
-    await rename(tmp, indexFile).catch(() => {});
-  };
-  const saveIndex = () => {
-    indexTimer ??= setTimeout(() => { indexTimer = null; void writeIndex(); }, 2000);
-    (indexTimer as { unref?: () => void }).unref?.();
+    return JSON.stringify({ v: 1, clean: true, rooms });
   };
   const fromIndexFile = await readFile(indexFile, 'utf8').then((t) => {
     const v = JSON.parse(t) as { v?: number; clean?: boolean; rooms?: Record<string, ServerRecord[]> };
@@ -160,16 +151,14 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
   };
   let recordsChecked: Promise<void>;
   if (fromIndexFile) {
-    // Not clean any more once this server runs (a crash from here on reads the record files first).
-    await writeIndex();
+    // Used up: a crash from here on finds none and reads the record files first.
+    await unlink(indexFile).catch(() => {});
     recordsChecked = (async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       takeFromFiles(await readRecordFiles());
-      await writeIndex();
     })();
   } else {
     takeFromFiles(await readRecordFiles());
-    await writeIndex();
     recordsChecked = Promise.resolve();
   }
   // A room's pages store's pages expire unless renewed (PeerPigeon's pages storage): when each was put or last
@@ -205,7 +194,6 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
       if (!m) index.set(rec.room, (m = new Map()));
       m.set(rec.slot, rec);
       changed.add(key);
-      saveIndex();
     },
     async list(room, tag) { return [...(index.get(room)?.values() ?? [])].filter((r) => !tag || r.tag === tag); },
     async rooms() { return [...index.keys()]; },
@@ -275,7 +263,6 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
         moved++;
       }
       if (index.get(room)?.size === 0) index.delete(room);
-      if (moved) saveIndex();
       const tmp = `${clearedFile}.${process.pid}.tmp`;
       await writeFile(tmp, JSON.stringify(cleared));
       await rename(tmp, clearedFile);
@@ -287,10 +274,9 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
     recordsChecked,
     // On a stop: the index file, marked clean, so the next start serves from it at once.
     flush() {
-      if (indexTimer) { clearTimeout(indexTimer); indexTimer = null; }
       try {
         const tmp = `${indexFile}.${process.pid}.tmp`;
-        writeFileSync(tmp, indexText(true));
+        writeFileSync(tmp, indexText());
         renameSync(tmp, indexFile);
       } catch { /* the next start reads the record files */ }
     },

@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { StoreFull, fsRecordStore } from '../src/node/server.ts';
@@ -46,12 +47,15 @@ test('records: the second start serves from records-index.json at once, then tak
     let store = await fsRecordStore(dir, { maxBytes: 0 });
     await store.put(rec(room, '1'.repeat(64), 'one'));
     await store.put(rec(room, '2'.repeat(64), 'two'));
+    assert.ok(!existsSync(path.join(dir, 'records-index.json')), 'not written while running')
     store.flush(); // as on a stop
     // Changed behind the index file's back (as in the moment before a stop): a new file, one changed, one gone.
     await writeFile(path.join(dir, 'rooms', room, `${'3'.repeat(64)}.json`), JSON.stringify(rec(room, '3'.repeat(64), 'three')));
     await writeFile(path.join(dir, 'rooms', room, `${'2'.repeat(64)}.json`), JSON.stringify(rec(room, '2'.repeat(64), 'two, newer')));
     await rm(path.join(dir, 'rooms', room, `${'1'.repeat(64)}.json`));
+    assert.ok(existsSync(path.join(dir, 'records-index.json')), 'written on a stop')
     store = await fsRecordStore(dir, { maxBytes: 0 });
+    assert.ok(!existsSync(path.join(dir, 'records-index.json')), 'used up by the start: none while running')
     // At once: what the index file says.
     assert.equal((await store.get(room, '1'.repeat(64)))?.blob, 'one');
     // Put now: newer than the file read in the background.
