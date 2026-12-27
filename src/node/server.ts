@@ -25,7 +25,8 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { PeerPigeonNode, type RoomHistory, type RoomStatsStore, type ServerRecord, type ServerRecordStore } from 'peerpigeon';
+import { hostname, networkInterfaces } from 'node:os';
+import { DEFAULT_SIGNALING_SERVERS, PeerPigeonNode, type RoomHistory, type RoomStatsStore, type ServerRecord, type ServerRecordStore } from 'peerpigeon';
 import { installWebRtc } from './webrtc.ts';
 import { openIcePorts, parseIcePorts } from './ice-ports.ts';
 import { chooseServerDir } from './where.ts';
@@ -285,6 +286,35 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
 
 const OWNER = /^[\w-]{20,100}\.[\w-]{20,100}$/;
 
+/** The relay on this machine (its /health), or null: whether it is in the federation, and what it says. */
+export async function localRelayHealth(port: string): Promise<{ federated: boolean; health: Record<string, unknown> } | null> {
+  const health = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) }).then((r) => (r.ok ? r.json() : null)).catch(() => null) as Record<string, unknown> | null;
+  if (!health || health.ok !== true) return null;
+  const url = typeof health.relay_url === 'string' ? health.relay_url : '';
+  return { federated: /^wss:\/\//.test(url) || (/^ws:\/\//.test(url) && !/^ws:\/\/(127\.|localhost|\[::1\])/.test(url)), health };
+}
+
+/**
+ * What this server tells its owner about its machine (PeerPigeon storage spec §10.4): the relay here, so a
+ * relay only its own network can reach still shows in the owner's Console. Null when there is none.
+ */
+export async function machineReport(port: string): Promise<Record<string, unknown> | null> {
+  const got = await localRelayHealth(port);
+  if (!got) return null;
+  const h = got.health;
+  const lan = Object.values(networkInterfaces()).flat().find((a) => a && a.family === 'IPv4' && !a.internal)?.address ?? null;
+  return {
+    host: hostname().split('.')[0],
+    relay: {
+      id: typeof h.node_id === 'string' ? h.node_id : null,
+      version: typeof h.version === 'string' ? h.version : null,
+      peers: typeof h.peers === 'number' ? h.peers : null,
+      federated: got.federated,
+      url: got.federated ? h.relay_url : lan ? `ws://${lan}:${port}/ws` : null,
+    },
+  };
+}
+
 /** The account that runs the server: PIGEONFS_OWNER, else <dir>/owner.json. */
 export function ownerOf(dir: string): string | null {
   const env = process.env.PIGEONFS_OWNER?.trim();
@@ -362,8 +392,30 @@ async function main(): Promise<void> {
     if (up) { signal = `ws://127.0.0.1:${port}/ws`; console.log(`Using the relay on this machine (${signal}).`); }
   }
   const store = await fsRecordStore(dir, { maxBytes: maxGB * 2 ** 30 });
-  const server = PeerPigeonNode.storageServer(signal ? { signalingServer: signal, automaticSignalingServer: false } : {}, store, { owner: () => ownerOf(dir), revoked: revokedIn(dir), roomStats: roomStatsIn(dir), ...(pageDays > 0 ? { pageDays } : {}) });
+  const relayPort = process.env.FREERTC_PORT ?? '8788';
+  const serverOptions = { owner: () => ownerOf(dir), revoked: revokedIn(dir), roomStats: roomStatsIn(dir), machine: () => machineReport(relayPort), ...(pageDays > 0 ? { pageDays } : {}) };
+  const server = PeerPigeonNode.storageServer(signal ? { signalingServer: signal, automaticSignalingServer: false } : {}, store, serverOptions);
   await server.start();
+  // On this machine's relay, and that relay only its own network can reach (mesh mode behind a router):
+  // listed on PeerPigeon's bootstrap relays too, by a second node with the same records, so its owner's
+  // Console and everyone else's apps find it (Dan, Dec 27: "a mesh only relay should show up in the
+  // console"). Outgoing links only: nothing is asked of the router for it.
+  let publicServer: { close(): Promise<void> } | null = null;
+  if (signal && /^ws:\/\/127\.0\.0\.1:/.test(signal)) {
+    void (async () => {
+      // A relay that federates says so within a few seconds of starting (its relay_url becomes public).
+      for (let i = 0; i < 12; i++) {
+        if ((await localRelayHealth(relayPort))?.federated) return;
+        await new Promise((r) => setTimeout(r, 2500));
+      }
+      // PIGEONFS_PUBLIC_SIGNAL (comma-separated): other relays instead, for tests.
+      const relays = process.env.PIGEONFS_PUBLIC_SIGNAL ? process.env.PIGEONFS_PUBLIC_SIGNAL.split(',') : [...DEFAULT_SIGNALING_SERVERS];
+      const s = PeerPigeonNode.storageServer({ signalingServer: relays[0], signalingServers: relays.slice(1), automaticSignalingServer: false }, store, serverOptions);
+      await s.start();
+      publicServer = s;
+      console.log('The relay on this machine is not in the federation: also listed on the bootstrap relays, so the Console and apps elsewhere find this server.');
+    })().catch((error) => console.log(`Not listed on the bootstrap relays: ${error?.message ?? error}`));
+  }
   const gb = (n: number) => `${(n / 2 ** 30).toFixed(n < 2 ** 30 ? 2 : 1)} GB`;
   { const u = store.usage(); console.log(`PigeonFS storage server is up; keeping records in ${dir} (${u.max ? gb(u.max) : 'no limit'}; counting the chunks).`); }
   const countStart = Date.now();
@@ -403,7 +455,7 @@ async function main(): Promise<void> {
     console.log('Stopping… (Ctrl+C again to stop now)');
     setTimeout(() => process.exit(0), 3000).unref();
     store.flush();
-    await Promise.all([server.close().catch(() => {}), opened?.close()]);
+    await Promise.all([server.close().catch(() => {}), publicServer?.close().catch(() => {}), opened?.close()]);
     process.exit(0);
   };
   process.on('SIGINT', () => void stop());
