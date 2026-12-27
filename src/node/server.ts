@@ -26,7 +26,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { hostname, networkInterfaces } from 'node:os';
-import { DEFAULT_SIGNALING_SERVERS, PeerPigeonNode, type RoomHistory, type RoomStatsStore, type ServerRecord, type ServerRecordStore } from 'peerpigeon';
+import { DEFAULT_SIGNALING_SERVERS, PeerPigeonNode, discoverSignalingRelays, type RoomHistory, type RoomStatsStore, type ServerRecord, type ServerRecordStore } from 'peerpigeon';
 import { installWebRtc } from './webrtc.ts';
 import { openIcePorts, parseIcePorts } from './ice-ports.ts';
 import { chooseServerDir } from './where.ts';
@@ -286,6 +286,19 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
 
 const OWNER = /^[\w-]{20,100}\.[\w-]{20,100}$/;
 
+/**
+ * Where a server on a mesh-only relay is also listed: the federated relays on machines (local relays with a
+ * wss name, from the DNS directory, not this machine's own) first, then the bootstrap relays. The cloud
+ * relays alone were not enough: on Dec 27 every one of them was over Cloudflare's daily limit (Error 1027),
+ * and the server could be found nowhere.
+ */
+export async function publicRelays(port: string): Promise<string[]> {
+  const own = (await localRelayHealth(port))?.health.node_id;
+  const found = await discoverSignalingRelays({ bootstrapServer: DEFAULT_SIGNALING_SERVERS[0], fallbackServers: DEFAULT_SIGNALING_SERVERS.slice(1), timeoutMs: 5000 }).catch(() => []);
+  const onMachines = found.filter((r) => r.kind === 'local' && !r.tunnelOnly && /^wss:\/\//.test(r.url) && !/\/t\//.test(r.url) && r.nodeId !== own).map((r) => r.url);
+  return [...new Set([...onMachines, ...DEFAULT_SIGNALING_SERVERS])];
+}
+
 /** The relay on this machine (its /health), or null: whether it is in the federation, and what it says. */
 export async function localRelayHealth(port: string): Promise<{ federated: boolean; health: Record<string, unknown> } | null> {
   const health = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) }).then((r) => (r.ok ? r.json() : null)).catch(() => null) as Record<string, unknown> | null;
@@ -409,7 +422,7 @@ async function main(): Promise<void> {
         await new Promise((r) => setTimeout(r, 2500));
       }
       // PIGEONFS_PUBLIC_SIGNAL (comma-separated): other relays instead, for tests.
-      const relays = process.env.PIGEONFS_PUBLIC_SIGNAL ? process.env.PIGEONFS_PUBLIC_SIGNAL.split(',') : [...DEFAULT_SIGNALING_SERVERS];
+      const relays = process.env.PIGEONFS_PUBLIC_SIGNAL ? process.env.PIGEONFS_PUBLIC_SIGNAL.split(',') : await publicRelays(relayPort);
       const s = PeerPigeonNode.storageServer({ signalingServer: relays[0], signalingServers: relays.slice(1), automaticSignalingServer: false }, store, serverOptions);
       await s.start();
       publicServer = s;
