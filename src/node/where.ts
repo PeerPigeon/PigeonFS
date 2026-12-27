@@ -28,10 +28,11 @@ function isServerData(dir: string): boolean {
 function contents(dir: string): string {
   if (!existsSync(dir)) return 'does not exist yet: it will be made';
   if (!isServerData(dir)) return 'no PigeonFS server data in it yet';
-  const count = (sub: string) => { try { return readdirSync(path.join(dir, sub)).length; } catch { return 0; } };
-  let chunks = 0;
-  try { for (const s of readdirSync(path.join(dir, 'blobs'))) chunks += readdirSync(path.join(dir, 'blobs', s)).length; } catch { /* unreadable */ }
-  return `${count('rooms')} room${count('rooms') === 1 ? '' : 's'}, ${chunks} chunk${chunks === 1 ? '' : 's'}`;
+  // Rooms only: counting the chunks listed every chunk's file before the server started, about two minutes
+  // for 377,000 on a USB drive (the Mini, Dec 26). The server prints the chunk count once it has it.
+  let rooms = 0;
+  try { rooms = readdirSync(path.join(dir, 'rooms')).length; } catch { /* unreadable */ }
+  return `${rooms} room${rooms === 1 ? '' : 's'}`;
 }
 
 /** Server data folders on this machine's drives (/Volumes/<drive>, two levels down) and here. */

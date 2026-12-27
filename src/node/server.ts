@@ -22,7 +22,7 @@
  * It never sees a room, a key or a value: each record is the room's own
  * ciphertext under a hashed slot. Records are kept in --dir, one folder per room (rooms/), and file chunks, sealed, under blobs/.
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PeerPigeonNode, type RoomHistory, type RoomStatsStore, type ServerRecord, type ServerRecordStore } from 'peerpigeon';
@@ -46,7 +46,7 @@ const ROOM = /^o?[0-9a-f]{64}$/;
 export const DEFAULT_MAX_GB = 10;
 export class StoreFull extends Error { constructor() { super('full'); } }
 
-export async function fsRecordStore(dir: string, options: { maxBytes?: number } = {}): Promise<ServerRecordStore & { usage(): { bytes: number; max: number } }> {
+export async function fsRecordStore(dir: string, options: { maxBytes?: number } = {}): Promise<ServerRecordStore & { usage(): { bytes: number; max: number }; counted: Promise<void>; recordsChecked: Promise<void>; flush(): void }> {
   // 0 (or less): no limit.
   const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_MAX_GB * 2 ** 30);
   const roomsDir = path.join(dir, 'rooms');
@@ -61,28 +61,117 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(at, items.length) }, async () => { while (next < items.length) await each(items[next++]); }));
   };
-  const blobFiles: [string, string][] = [];
-  for (const sub of await readdir(blobsDir).catch(() => [] as string[])) {
-    for (const name of await readdir(path.join(blobsDir, sub)).catch(() => [] as string[])) if (HEX.test(name)) blobFiles.push([sub, name]);
-  }
-  await many(blobFiles, async ([sub, name]) => { blobSizes.set(name, (await stat(path.join(blobsDir, sub, name)).catch(() => null))?.size ?? 0); });
+  // The chunks are counted after the server starts, not before (Dan, Dec 26: "8 fucking minutes? why!?"): one
+  // file per chunk, 377,000 on the Mini's USB drive, took about two minutes to list and minutes more to size,
+  // and nothing was served meanwhile. A chunk is read from its file whether counted yet or not; only the size
+  // limit, the list of chunks and dropping expired ones need the count, and those wait for it (`counted`).
+  let isCounted = false;
+  const counted: Promise<void> = (async () => {
+    // Let the server start first.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (const sub of await readdir(blobsDir).catch(() => [] as string[])) {
+      const names = (await readdir(path.join(blobsDir, sub)).catch(() => [] as string[])).filter((name) => HEX.test(name));
+      await many(names, async (name) => {
+        if (blobSizes.has(name)) return; // put since the start
+        const size = (await stat(path.join(blobsDir, sub, name)).catch(() => null))?.size;
+        if (size != null && !blobSizes.has(name)) blobSizes.set(name, size);
+      });
+    }
+    isCounted = true;
+  })();
   const recordSizes = new Map<string, number>();
   const used = () => { let n = 0; for (const b of blobSizes.values()) n += b; for (const b of recordSizes.values()) n += b; return n; };
   const fits = (more: number) => maxBytes === 0 || used() + more <= maxBytes;
-  const recordFiles: [string, string][] = [];
-  for (const room of await readdir(roomsDir).catch(() => [] as string[])) {
-    if (!ROOM.test(room)) continue;
-    index.set(room, new Map());
-    for (const name of await readdir(path.join(roomsDir, room)).catch(() => [] as string[])) if (name.endsWith('.json')) recordFiles.push([room, name]);
+  // Every record is its own file too, and reading them was the other slow part of a start: 27,716 files (0.9 MB
+  // in all) took two minutes on the Mini's USB drive (Dec 26). So the index is also kept as one file,
+  // records-index.json, written a moment after each change: a start reads that and serves at once, then reads
+  // the record files in the background and takes from them anything the index file missed (a change in the
+  // moment before a stop). The record files stay what counts; the index file is only a quicker way to start.
+  const indexFile = path.join(dir, 'records-index.json');
+  const changed = new Set<string>(); // room/slot put or removed since the start: newer than either copy
+  const readRecordFiles = async () => {
+    const rooms = new Map<string, Map<string, { rec: ServerRecord; size: number }>>();
+    const files: [string, string][] = [];
+    for (const room of await readdir(roomsDir).catch(() => [] as string[])) {
+      if (!ROOM.test(room)) continue;
+      rooms.set(room, new Map());
+      for (const name of await readdir(path.join(roomsDir, room)).catch(() => [] as string[])) if (name.endsWith('.json')) files.push([room, name]);
+    }
+    await many(files, async ([room, name]) => {
+      try {
+        const text = await readFile(path.join(roomsDir, room, name), 'utf8');
+        const rec = JSON.parse(text) as ServerRecord;
+        rooms.get(room)!.set(rec.slot, { rec, size: Buffer.byteLength(text) });
+      } catch { /* a torn file: skipped */ }
+    });
+    return rooms;
+  };
+  let indexTimer: ReturnType<typeof setTimeout> | null = null;
+  // `clean`: written on a stop, after every change. Only a clean index file is started from; after a crash (or
+  // a stop that didn't finish) the record files are read first, as before.
+  const indexText = (clean: boolean) => {
+    const rooms: Record<string, ServerRecord[]> = {};
+    for (const [room, m] of index) rooms[room] = [...m.values()];
+    return JSON.stringify({ v: 1, clean, rooms });
+  };
+  const writeIndex = async () => {
+    const tmp = `${indexFile}.${process.pid}.tmp`;
+    await writeFile(tmp, indexText(false)).catch(() => {});
+    await rename(tmp, indexFile).catch(() => {});
+  };
+  const saveIndex = () => {
+    indexTimer ??= setTimeout(() => { indexTimer = null; void writeIndex(); }, 2000);
+    (indexTimer as { unref?: () => void }).unref?.();
+  };
+  const fromIndexFile = await readFile(indexFile, 'utf8').then((t) => {
+    const v = JSON.parse(t) as { v?: number; clean?: boolean; rooms?: Record<string, ServerRecord[]> };
+    if (v?.v !== 1 || v.clean !== true || !v.rooms || typeof v.rooms !== 'object') return false;
+    for (const [room, recs] of Object.entries(v.rooms)) {
+      if (!ROOM.test(room) || !Array.isArray(recs)) continue;
+      const m = new Map<string, ServerRecord>();
+      for (const rec of recs) {
+        if (!rec || typeof rec.slot !== 'string') continue;
+        m.set(rec.slot, rec);
+        recordSizes.set(`${room}/${rec.slot}`, Buffer.byteLength(JSON.stringify(rec)));
+      }
+      index.set(room, m);
+    }
+    return true;
+  }, () => false);
+  const takeFromFiles = (rooms: Awaited<ReturnType<typeof readRecordFiles>>) => {
+    for (const [room, m] of rooms) {
+      let have = index.get(room);
+      if (!have) index.set(room, (have = new Map()));
+      for (const [slot, { rec, size }] of m) {
+        const key = `${room}/${slot}`;
+        if (changed.has(key)) continue;
+        have.set(slot, rec);
+        recordSizes.set(key, size);
+      }
+    }
+    // In the index file but no longer a file (and not put since): gone.
+    for (const [room, have] of index) {
+      for (const slot of [...have.keys()]) {
+        const key = `${room}/${slot}`;
+        if (!changed.has(key) && !rooms.get(room)?.has(slot)) { have.delete(slot); recordSizes.delete(key); }
+      }
+      if (!have.size && !rooms.has(room)) index.delete(room);
+    }
+  };
+  let recordsChecked: Promise<void>;
+  if (fromIndexFile) {
+    // Not clean any more once this server runs (a crash from here on reads the record files first).
+    await writeIndex();
+    recordsChecked = (async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      takeFromFiles(await readRecordFiles());
+      await writeIndex();
+    })();
+  } else {
+    takeFromFiles(await readRecordFiles());
+    await writeIndex();
+    recordsChecked = Promise.resolve();
   }
-  await many(recordFiles, async ([room, name]) => {
-    try {
-      const text = await readFile(path.join(roomsDir, room, name), 'utf8');
-      const rec = JSON.parse(text) as ServerRecord;
-      index.get(room)!.set(rec.slot, rec);
-      recordSizes.set(`${room}/${rec.slot}`, Buffer.byteLength(text));
-    } catch { /* a torn file: skipped */ }
-  });
   // A room's pages store's pages expire unless renewed (PeerPigeon's pages storage): when each was put or last
   // renewed, in leases.json (written a moment after a change). A blob not in it is kept for good.
   const leasesFile = path.join(dir, 'leases.json');
@@ -115,6 +204,8 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
       let m = index.get(rec.room);
       if (!m) index.set(rec.room, (m = new Map()));
       m.set(rec.slot, rec);
+      changed.add(key);
+      saveIndex();
     },
     async list(room, tag) { return [...(index.get(room)?.values() ?? [])].filter((r) => !tag || r.tag === tag); },
     async rooms() { return [...index.keys()]; },
@@ -126,6 +217,9 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
     async putBlob(address, sealed) {
       if (!HEX.test(address)) throw new Error('bad address');
       if (blobSizes.has(address)) return;
+      // With a limit, whether it fits needs every chunk counted.
+      if (maxBytes > 0) await counted;
+      if (blobSizes.has(address)) return;
       if (!fits(sealed.length)) throw new StoreFull();
       const folder = path.join(blobsDir, address.slice(0, 2));
       await mkdir(folder, { recursive: true });
@@ -134,11 +228,14 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
       await rename(tmp, file);
       blobSizes.set(address, sealed.length);
     },
+    // Not counted yet: the chunks counted so far (the rest are placed on a later round).
     async blobs() { return [...blobSizes.keys()]; },
     async leaseBlob(address, at) { if (HEX.test(address)) { leases.set(address, at); saveLeases(); } },
     async keepBlob(address) { if (leases.delete(address)) saveLeases(); },
-    async blobLease(address) { return blobSizes.has(address) ? (leases.get(address) ?? null) : null; },
+    // Not counted yet: leases.json still says which chunks are leased.
+    async blobLease(address) { return blobSizes.has(address) || !isCounted ? (leases.get(address) ?? null) : null; },
     async dropExpiredBlobs(before) {
+      await counted;
       const gone: string[] = [];
       for (const [address, at] of leases) {
         if (at >= before) continue;
@@ -158,6 +255,8 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
     // server or peer still has is not taken again.
     async remove(room, slots, at, options?: { erase?: boolean }) {
       if (!ROOM.test(room)) return 0;
+      // A record the index file missed is still found and moved.
+      await recordsChecked;
       const erase = options?.erase === true;
       const aside = path.join(dir, 'removed', new Date().toISOString().replace(/[:.]/g, '-'), room);
       let moved = 0;
@@ -172,9 +271,11 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
         }
         index.get(room)!.delete(slot);
         recordSizes.delete(`${room}/${slot}`);
+        changed.add(`${room}/${slot}`);
         moved++;
       }
       if (index.get(room)?.size === 0) index.delete(room);
+      if (moved) saveIndex();
       const tmp = `${clearedFile}.${process.pid}.tmp`;
       await writeFile(tmp, JSON.stringify(cleared));
       await rename(tmp, clearedFile);
@@ -182,6 +283,17 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
     },
     async clearedAt(room, slot) { return cleared[`${room}:${slot}`] ?? 0; },
     usage() { return { bytes: used(), max: maxBytes }; },
+    counted,
+    recordsChecked,
+    // On a stop: the index file, marked clean, so the next start serves from it at once.
+    flush() {
+      if (indexTimer) { clearTimeout(indexTimer); indexTimer = null; }
+      try {
+        const tmp = `${indexFile}.${process.pid}.tmp`;
+        writeFileSync(tmp, indexText(true));
+        renameSync(tmp, indexFile);
+      } catch { /* the next start reads the record files */ }
+    },
   };
 }
 
@@ -267,7 +379,12 @@ async function main(): Promise<void> {
   const server = PeerPigeonNode.storageServer(signal ? { signalingServer: signal, automaticSignalingServer: false } : {}, store, { owner: () => ownerOf(dir), revoked: revokedIn(dir), roomStats: roomStatsIn(dir), ...(pageDays > 0 ? { pageDays } : {}) });
   await server.start();
   const gb = (n: number) => `${(n / 2 ** 30).toFixed(n < 2 ** 30 ? 2 : 1)} GB`;
-  { const u = store.usage(); console.log(`PigeonFS storage server is up; keeping records in ${dir} (${gb(u.bytes)} of ${u.max ? gb(u.max) : 'no limit'}).`); }
+  { const u = store.usage(); console.log(`PigeonFS storage server is up; keeping records in ${dir} (${u.max ? gb(u.max) : 'no limit'}; counting the chunks).`); }
+  const countStart = Date.now();
+  void store.counted.then(async () => {
+    const u = store.usage(), b = await store.blobUsage?.();
+    console.log(`Chunks counted: ${b?.count ?? 0} in ${Math.round((Date.now() - countStart) / 1000)} s; ${gb(u.bytes)} of ${u.max ? gb(u.max) : 'no limit'} kept.`);
+  });
   // The page too, from the same command (--no-page to leave it out).
   if (!process.argv.includes('--no-page')) {
     try {
@@ -299,6 +416,7 @@ async function main(): Promise<void> {
     stopping = true;
     console.log('Stopping… (Ctrl+C again to stop now)');
     setTimeout(() => process.exit(0), 3000).unref();
+    store.flush();
     await Promise.all([server.close().catch(() => {}), opened?.close()]);
     process.exit(0);
   };

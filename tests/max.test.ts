@@ -23,6 +23,7 @@ test('the most a server keeps: new records and chunks refused once full, what it
     assert.ok(before > 600 && before <= 1000, `${before}`);
     // A restarted server counts what is on disk.
     store = await fsRecordStore(dir, { maxBytes: 1000 });
+    await store.counted;
     assert.equal(store.usage().bytes, before);
     // Clearing a record frees its room.
     await store.remove!('d'.repeat(64), ['1'.repeat(64)], Date.now(), { erase: true });
