@@ -4,7 +4,7 @@
  * carries their signaling. Peers find it through the relays (it announces the
  * role 'storage'), link to it over WebRTC, and move their records to it.
  *
- *   npm run server -- [--dir pigeonfs-server] [--signal ws://…] [--no-page] [--owner <account key>] [--page-days 7] [--max-gb 10] [--ice-ports 9445-9564]
+ *   npm run server -- [--dir pigeonfs-server] [--signal ws://…] [--no-page] [--owner <account key>] [--page-days 7] [--proofs required] [--check-proofs] [--max-gb 10] [--ice-ports 9445-9564]
  *
  * --ice-ports (or PIGEONFS_ICE_PORTS): the UDP range browsers connect to, forwarded by the router (UPnP or
  * NAT-PMP) so a browser on any network reaches this server; "off" for any port (this network only).
@@ -359,6 +359,37 @@ export function revokedIn(dir: string): { has(member: string): boolean; set(memb
 }
 
 /**
+ * Whose writers' list is whose (PeerPigeon's storage spec §20.11): for each account's key, the first list this server
+ * saw of it, in <dir>/lists.json. One that is there is never changed. A file that can't be read is set aside, and the
+ * server learns the lists again from the records it has.
+ */
+export function listsIn(dir: string): { get(pub: string): string | undefined; set(pub: string, list: string): void } {
+  const file = path.join(dir, 'lists.json');
+  const known = new Map<string, string>();
+  let text: string | null = null;
+  try { text = readFileSync(file, 'utf8'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+  if (text !== null) {
+    try {
+      for (const [pub, list] of Object.entries(JSON.parse(text) as Record<string, unknown>)) if (typeof list === 'string') known.set(pub, list);
+    } catch {
+      const aside = `${file}.unreadable-${Date.now()}`;
+      renameSync(file, aside);
+      console.error(`lists.json could not be read: kept as ${aside}, and learned again from the records here.`);
+    }
+  }
+  return {
+    get: (pub) => known.get(pub),
+    set: (pub, list) => {
+      if (known.has(pub)) return;
+      known.set(pub, list);
+      // Written whole beside it, then put in its place: a stop halfway leaves the one before.
+      writeFileSync(`${file}.new`, `${JSON.stringify(Object.fromEntries(known), null, 2)}\n`, { mode: 0o600 });
+      renameSync(`${file}.new`, file);
+    },
+  };
+}
+
+/**
  * How many were in each room this server keeps, over time (counts only, by the room's hashed id), kept in
  * <dir>/stats/<room>.json so the console's graphs survive a restart.
  */
@@ -406,13 +437,23 @@ async function main(): Promise<void> {
   }
   const store = await fsRecordStore(dir, { maxBytes: maxGB * 2 ** 30 });
   const relayPort = process.env.FREERTC_PORT ?? '8788';
-  const serverOptions = { owner: () => ownerOf(dir), revoked: revokedIn(dir), roomStats: roomStatsIn(dir), machine: () => machineReport(relayPort), ...(pageDays > 0 ? { pageDays } : {}) };
+  // 'required': what a person with a writers' list writes, clears or erases is taken only when that list says so
+  // (PeerPigeon's storage spec §9.4, §20.11, §20.12). Only once every app that writes here is on PeerPigeon 1.2.66 or
+  // newer and gives storage its whole key pair; without it nothing is refused for want of a list.
+  const proofs = arg('proofs') ?? process.env.PIGEONFS_PROOFS?.trim() ?? '';
+  if (proofs && proofs !== 'required' && proofs !== 'transition') throw new Error('--proofs (PIGEONFS_PROOFS): transition or required');
+  const serverOptions = { ...(proofs ? { proofs: proofs as 'transition' | 'required' } : {}), lists: listsIn(dir), owner: () => ownerOf(dir), revoked: revokedIn(dir), roomStats: roomStatsIn(dir), machine: () => machineReport(relayPort), ...(pageDays > 0 ? { pageDays } : {}) };
   const server = PeerPigeonNode.storageServer(signal ? { signalingServer: signal, automaticSignalingServer: false } : {}, store, serverOptions);
   await server.start();
+  // --check-proofs (PIGEONFS_CHECK_PROOFS=1): says once, a minute after starting, how ready the records here are for
+  // --proofs required. Changes nothing.
+  if (process.argv.includes('--check-proofs') || process.env.PIGEONFS_CHECK_PROOFS === '1') {
+    (setTimeout(() => void server.checkProofs().then((n) => console.log(`Writers' lists: ${n.proven} records proven, ${n.unproven} not in their owner's list, ${n.unknown} could not be told, ${n.noList} of owners with no list.`),
+      (e) => console.error("Writers' lists: the check failed:", e instanceof Error ? e.message : e)), 60_000) as { unref?: () => void }).unref?.();
+  }
   // On this machine's relay, and that relay only its own network can reach (mesh mode behind a router):
   // listed on PeerPigeon's bootstrap relays too, by a second node with the same records, so its owner's
-  // Console and everyone else's apps find it (Dan, Dec 27: "a mesh only relay should show up in the
-  // console"). Outgoing links only: nothing is asked of the router for it.
+  // Console and everyone else's apps find it. Outgoing links only: nothing is asked of the router for it.
   let publicServer: { close(): Promise<void> } | null = null;
   if (signal && /^ws:\/\/127\.0\.0\.1:/.test(signal)) {
     void (async () => {
