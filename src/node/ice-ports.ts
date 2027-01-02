@@ -31,8 +31,9 @@ export function parseIcePorts(text: string | undefined): [number, number] | null
   return [low, high];
 }
 
-type Mapping = { externalIp?: string | null; close(): Promise<void> };
-type PortMap = { mapPort(o: { internalPort: number; externalPort: number; protocol: 'UDP'; description: string; log?: (line: string) => void }): Promise<Mapping | null>; isNonPublicIPv4(ip: string): boolean };
+type Mapping = { method?: string; externalIp?: string | null; close(): Promise<void> };
+type MapPort = (o: { internalPort: number; externalPort: number; protocol: 'UDP'; description: string; log?: (line: string) => void }) => Promise<Mapping | null>;
+export type PortMap = { mapPort: MapPort; mapWithPmp?: MapPort; isNonPublicIPv4(ip: string): boolean };
 
 /** freertc's port mapping (not in its exports: loaded from its folder, found through its package.json). */
 async function portmap(): Promise<PortMap | null> {
@@ -47,10 +48,10 @@ async function portmap(): Promise<PortMap | null> {
  * Ask the router to forward every port of the range here. Resolves with the public address (the router's,
  * or PIGEONFS_PUBLIC_IP), how many ports it forwarded, and close() to take the forwards back.
  */
-export async function openIcePorts(range: [number, number], log: (line: string) => void = () => {}): Promise<{ publicIp: string | null; forwarded: number; total: number; close(): Promise<void> }> {
+export async function openIcePorts(range: [number, number], log: (line: string) => void = () => {}, using?: PortMap | null): Promise<{ publicIp: string | null; forwarded: number; total: number; close(): Promise<void> }> {
   const total = range[1] - range[0] + 1;
   const given = process.env.PIGEONFS_PUBLIC_IP?.trim() || null;
-  const pm = await portmap();
+  const pm = using === undefined ? await portmap() : using;
   const mappings: Mapping[] = [];
   let publicIp = given;
   // The first port alone: no router answering means none will, so the rest isn't asked (3 s, not minutes).
@@ -62,8 +63,11 @@ export async function openIcePorts(range: [number, number], log: (line: string) 
     // One at a time, a moment apart: eight at once made a home router's UPnP service restart (Dan's, Dec 13),
     // which dropped every forward it held, the relay's TCP ones too. freertc's portmap renews each forward
     // and asks the router again when it has forgotten them.
+    // The way that worked for the first: mapPort looks for UPnP first, and a router that only answers NAT-PMP
+    // made each port wait out that search (3 s, so over 6 minutes for 120 before the server served anything).
+    const map = first.method === 'nat-pmp' && pm.mapWithPmp ? pm.mapWithPmp : pm.mapPort;
     for (const port of ports) {
-      const m = await pm.mapPort({ internalPort: port, externalPort: port, protocol: 'UDP', description: `pigeonfs webrtc ${port}` }).catch(() => null);
+      const m = await map({ internalPort: port, externalPort: port, protocol: 'UDP', description: `pigeonfs webrtc ${port}` }).catch(() => null);
       if (m) { mappings.push(m); if (!publicIp && m.externalIp && !pm.isNonPublicIPv4(m.externalIp)) publicIp = m.externalIp; }
       await new Promise((r) => setTimeout(r, MAP_GAP_MS));
     }

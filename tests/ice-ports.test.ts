@@ -2,7 +2,7 @@
 // offered as a host candidate on ports from it.
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
-import { DEFAULT_ICE_PORTS, parseIcePorts } from '../src/node/ice-ports.ts';
+import { DEFAULT_ICE_PORTS, openIcePorts, parseIcePorts } from '../src/node/ice-ports.ts';
 import { installWebRtc } from '../src/node/webrtc.ts';
 
 // WebRTC (werift) can keep sockets and timers open after a test that failed or timed out, and then this
@@ -72,4 +72,20 @@ test('the public candidate answers on every address here (a VM: not bound to its
   } finally {
     a.close(); b.close();
   }
+});
+
+test('a router that answers only NAT-PMP is asked that way for every port after the first', async () => {
+  const asked: string[] = [];
+  const mapping = { method: 'nat-pmp', externalIp: '203.0.113.7', close: async () => {} };
+  const pm = {
+    mapPort: async (o: { internalPort: number }) => { asked.push(`any ${o.internalPort}`); return mapping; },
+    mapWithPmp: async (o: { internalPort: number }) => { asked.push(`pmp ${o.internalPort}`); return mapping; },
+    isNonPublicIPv4: () => false,
+  };
+  const r = await openIcePorts([9700, 9703], () => {}, pm);
+  assert.deepEqual(asked, ['any 9700', 'pmp 9701', 'pmp 9702', 'pmp 9703']);
+  assert.equal(r.forwarded, 4);
+  asked.length = 0;
+  await openIcePorts([9700, 9702], () => {}, { ...pm, mapPort: async (o) => { asked.push(`any ${o.internalPort}`); return { ...mapping, method: 'upnp' }; } });
+  assert.deepEqual(asked, ['any 9700', 'any 9701', 'any 9702']);
 });
