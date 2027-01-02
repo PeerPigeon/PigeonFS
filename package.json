@@ -17,7 +17,7 @@
   "dependencies": {
     "@fontsource-variable/archivo": "^5.3.0",
     "freertc": "^0.6.14",
-    "peerpigeon": "^1.2.67",
+    "peerpigeon": "^1.2.68",
     "pigeonidp": "^1.0.17",
     "werift": "0.24.4",
     "ws": "^8.23.1"
