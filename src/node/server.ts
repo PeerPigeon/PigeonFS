@@ -219,6 +219,12 @@ export async function fsRecordStore(dir: string, options: { maxBytes?: number } 
     },
     // Not counted yet: the chunks counted so far (the rest are placed on a later round).
     async blobs() { return [...blobSizes.keys()]; },
+    // Whether each is here, without reading it: what another server asks before it copies its own (PeerPigeon's storage
+    // spec §17.2). Before the chunks are counted, the disk says.
+    async hasBlobs(addresses: string[]) {
+      if (isCounted) return addresses.map((a) => blobSizes.has(a));
+      return Promise.all(addresses.map((a) => blobSizes.has(a) || (HEX.test(a) ? stat(path.join(blobsDir, a.slice(0, 2), a)).then(() => true, () => false) : false)));
+    },
     async leaseBlob(address, at) { if (HEX.test(address)) { leases.set(address, at); saveLeases(); } },
     async keepBlob(address) { if (leases.delete(address)) saveLeases(); },
     // Not counted yet: leases.json still says which chunks are leased.

@@ -10,6 +10,16 @@ import { fsRecordStore } from '../src/node/server.ts'
 const hex = (c: string) => c.repeat(64)
 const rec = (room: string, slot: string, at: number) => ({ room, slot, tag: 'a'.repeat(16), at, blob: { iv: 'x', ct: 'y' }, wh: 'f'.repeat(64) }) as any
 
+test("whether blobs are here, before and after the chunks are counted", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pfs-store-"))
+  const first = await fsRecordStore(dir); await first.counted
+  await first.putBlob!(hex("a"), new Uint8Array(10))
+  assert.deepEqual(await first.hasBlobs!([hex("a"), hex("b"), "../x"]), [true, false, false])
+  const again = await fsRecordStore(dir)
+  assert.deepEqual(await again.hasBlobs!([hex("a"), hex("b"), "../x"]), [true, false, false]); await again.counted
+  assert.deepEqual(await again.hasBlobs!([hex("a"), hex("b")]), [true, false])
+})
+
 test('a clear sets records aside in removed/; an erase deletes them, keeping only when (no content)', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'pfs-store-'))
   const store = await fsRecordStore(dir)
